@@ -938,8 +938,11 @@ export default class Review extends View {
       for (const f of u.files) rows.push(this.fileRow(u, f, t));
       if (u.limited) rows.push(div().px(8).py(2).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files"));
     }
+    // A change of mode, branch or selection empties `units` until the load it
+    // starts has listed the files, which takes seconds on a remote machine.
     const empty = this.error || (this.loading && !this.repo ? "Loading…" : !this.repo ? "No folder"
       : this.mode === "commits" && !(this.selected ?? []).length ? "Select the commits to review above"
+      : this.loading && !this.units.length ? "Loading…"
       : this.mode === "uncommitted" ? "No uncommitted changes" : "No changes");
     return v_flex().id("review-files").flex_none().h(Math.min(220, Math.max(40, rows.length * 28 + 12))).overflow_y_scrollbar().p(6).border_b(1).border_color(t.border)
       .children(rows).when(!rows.length, (e) => e.child(div().p(8).text_color(t.dim).child(empty)));
