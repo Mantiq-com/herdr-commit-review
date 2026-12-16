@@ -1029,27 +1029,35 @@ export default class Review extends View {
         : (() => { const a = anchorOf(this.rows, target.from, target.to); return a ? `${name} · ${spanOf({ line: a.line, end_line: a.endLine, side: a.side })}` : name; })();
     }
     const primary = th ? (c.editing ? "Save" : "Reply") : "Add comment";
-    return v_flex().id("comment-card").flex_none().gap(8).p(10).text_size(12)
+    // The card never grows past the room it has: the diff's height when it
+    // floats, the panel's space left when docked. The comments give up the
+    // difference and scroll.
+    return v_flex().id("comment-card").gap(8).p(10).text_size(12)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_mouse_up("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => cx.stop_propagation())
-      .when(!docked, (e) => e.absolute().top(12).right(14).w(340).rounded(10).border_1().border_color(t.border).bg(t.surface + "f2").shadow_lg())
-      .when(docked, (e) => e.w_full().bg(t.surface).border_t(1).border_color(t.border))
+      .when(!docked, (e) => e.flex_none().absolute().top(12).right(14).w(340).rounded(10).border_1().border_color(t.border).bg(t.surface + "f2").shadow_lg()
+        .when(this.diffHeight > 0, (e) => e.max_h(Math.max(0, this.diffHeight - 24))))
+      .when(docked, (e) => e.flex_shrink(1).min_h(0).w_full().bg(t.surface).border_t(1).border_color(t.border))
       .child(h_flex().items_center().gap(6)
         .child(div().font_semibold().child(title))
         .child(div().flex_1())
         .child(div().id("card-close").size(20).flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(stop((_e, cx) => this.closeComposer(cx))).tooltip("Close (Esc)").child("×")))
       .child(div().text_size(11).text_color(t.dim).whitespace_normal().child(where))
-      .when(Boolean(th), (e) => e.child(v_flex().id("thread-comments").max_h(260).overflow_y_scrollbar().gap(6)
-        .when(th.line !== null && th.line !== undefined && Boolean(th.quote), (e) => e.child(v_flex().p(6).rounded(6).bg(t.background).font_family(codeFont()).text_size(10.5).text_color(t.dim)
-          .children(th.quote.split("\n").slice(0, 8).map((l, i) => div().truncate().child(`${String(th.line + i).padStart(5)} | ${l}`)))))
-        .children(th.comments.map((cm) => {
-          const mine = cm.pending && cm.role === "person";
-          return v_flex().id(`cm-${cm.id}`).flex_none().gap(2).p(6).rounded(6).bg(c.editing === cm.id ? t.selected : t.raised)
-            .child(h_flex().gap(6).items_center()
-              .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(cm.role === "agent" ? t.accent : t.muted).child(who(cm)))
-              .when(cm.role === "agent" && Boolean(cm.terminal), (e) => e.child(link(`focus-${cm.id}`, "Go to agent", t.dim, () => this.focusAgent(cm), `Focus terminal ${cm.terminal}`)))
-              .when(mine && c.editing !== cm.id, (e) => e.child(link(`edit-${cm.id}`, "Edit", t.dim, (_e, cx) => this.editPending(cm, cx), "Not submitted yet: you can still change it"))))
-            .child(div().text_size(12).whitespace_normal().child(cm.text));
-        }))))
+      // overflow_y_scrollbar() wraps a list in an element that keeps the list's
+      // sizing out of the layout, so the list scrolls by itself, beside its bar.
+      .when(Boolean(th), (e) => e.child(v_flex().relative().min_h(0)
+        .child(v_flex().id("thread-comments").max_h(260).overflow_y_scroll().gap(6)
+          .when(th.line !== null && th.line !== undefined && Boolean(th.quote), (e) => e.child(v_flex().p(6).rounded(6).bg(t.background).font_family(codeFont()).text_size(10.5).text_color(t.dim)
+            .children(th.quote.split("\n").slice(0, 8).map((l, i) => div().truncate().child(`${String(th.line + i).padStart(5)} | ${l}`)))))
+          .children(th.comments.map((cm) => {
+            const mine = cm.pending && cm.role === "person";
+            return v_flex().id(`cm-${cm.id}`).flex_none().gap(2).p(6).rounded(6).bg(c.editing === cm.id ? t.selected : t.raised)
+              .child(h_flex().gap(6).items_center()
+                .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(cm.role === "agent" ? t.accent : t.muted).child(who(cm)))
+                .when(cm.role === "agent" && Boolean(cm.terminal), (e) => e.child(link(`focus-${cm.id}`, "Go to agent", t.dim, () => this.focusAgent(cm), `Focus terminal ${cm.terminal}`)))
+                .when(mine && c.editing !== cm.id, (e) => e.child(link(`edit-${cm.id}`, "Edit", t.dim, (_e, cx) => this.editPending(cm, cx), "Not submitted yet: you can still change it"))))
+              .child(div().text_size(12).whitespace_normal().child(cm.text));
+          })))
+        .child(Scrollbar.vertical("thread-comments").absolute().inset_0())))
       .child(div().w_full().child(Textarea.new(this.note).w_full().px(8).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
       .child(div().text_size(10.5).text_color(t.dim).whitespace_normal().child(th ? "Your comments stay pending until Submit review sends them. Enter saves, shift-enter starts a new line, Esc closes."
         : c.kind === "file" ? "Click a line to comment on lines instead. Enter adds, Esc cancels." : "Click another line to widen the range. Enter adds, shift-enter starts a new line, Esc cancels."))
@@ -1097,7 +1105,8 @@ export default class Review extends View {
     // The rows under a thread keep a faint mark in their margin.
     const marked = new Set();
     for (const it of this.items) if (it.at) for (let j = it.at.from; j <= it.at.to; j++) marked.add(j);
-    return h_flex().flex_1().min_h(0).items_stretch()
+    return h_flex().id("review-diff-area").flex_1().min_h(0).items_stretch()
+      .on_size_change((size, cx) => { if (size.height !== this.diffHeight) { this.diffHeight = size.height; cx.notify(); } })
       .child(div().flex_1().min_w(0).min_h(0).relative().font_family(codeFont()).text_size(this.fontSize)
         .child(div().id("review-diff-x").size_full().overflow_x_scrollbar()
           .child(div().w_full().min_w(this.diffWidth).h_full().child(v_virtual_list("review-diff", this.items.length, this.sizes.length ? this.sizes : this.row, (i) => this.items[i].key,
