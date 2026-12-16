@@ -61,7 +61,10 @@ Top to bottom, in one rounded card on the theme's `background`:
 6. **Comment card**, 340px, floating over the top right of the diff (a strip
    under it when the panel is narrower than 600px): a new comment's box, or a
    whole thread with its lines, every comment, a reply box and Resolve / Reopen
-   and Send to agent.
+   and Send to agent. The thread's lines and comments scroll in a list of at
+   most 260px, with its own scrollbar. The card never grows past the diff's
+   height, or, as a strip, past the room left under the file list: the list
+   shrinks instead, so the reply box and the buttons stay in view.
 
 With `props.switch` the mod draws only a 32px strip with two pills,
 **Changes | Review**, which switch the layout stack `changes-views` between
