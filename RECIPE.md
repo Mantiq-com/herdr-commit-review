@@ -17,7 +17,8 @@ Top to bottom, in one rounded card on the theme's `background`:
    box with the branch name and a chevron; its popover lists local branches,
    marking "checked out" and "base"; not in Uncommitted mode, which is always
    the checked-out branch), then on the right **Ask agent** (a box with a
-   chevron; its popover lists the installed agents).
+   chevron; its popover lists the installed agents). Both popovers are as tall
+   as their list, up to 320px; a longer list scrolls, with its own scrollbar.
 2. **Status row**, 30px, 11.5px text: "3/12 viewed" (green when all are
    viewed), `+added` in green and `−removed` in red, and on the right a 22px
    pane button (Lucide's panel-right) while a file is open, then a solid
@@ -196,6 +197,8 @@ there are none.
 - In a repository on a branch with commits, Branch mode lists them and the
   files; ticking a file dims it, and after a new commit to that file the row
   reads "changed".
+- In a repository with more branches than the branch picker can show at once,
+  its list scrolls to the last branch, and a click there selects that branch.
 - A comment on a line stays pending, `herdr-review list` does not show it,
   Submit review sends it, and then `herdr-review list` does.
 - `herdr-review comment --commit HEAD --path <a changed file> --line <a changed line> -- "x"`

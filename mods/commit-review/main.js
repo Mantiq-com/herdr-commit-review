@@ -837,13 +837,15 @@ export default class Review extends View {
       .child(div().min_w(0).truncate().text_size(12).child(this.branch ?? "")).child(svg(`${ICONS}/chevron-down.svg`).size(11).flex_none().text_color(t.dim));
     return Popover.new("branch").open(this.choosing === "branch").on_open_change((open, cx) => { this.choosing = open ? "branch" : null; cx.notify(); })
       .trigger(box)
-      .content(v_flex().id("branch-list").mt(4).min_w(220).max_h(320).overflow_y_scrollbar().p(4).gap(1).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
-        .children(this.branches.map((b) => h_flex().id(`branch-${b}`).h(26).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => this.setBranch(b, cx))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).child(b))
-          .when(b === this.current, (e) => e.child(div().text_size(10.5).text_color(t.dim).child("checked out")))
-          .when(b === this.base, (e) => e.child(div().text_size(10.5).text_color(t.dim).child("base")))
-          .child(b === this.branch ? svg(`${ICONS}/check.svg`).size(12).text_color(t.accent) : div().w(12)))));
+      .content(v_flex().relative().mt(4).min_w(220).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
+        .child(v_flex().id("branch-list").max_h(320).overflow_y_scroll().p(4).gap(1)
+          .children(this.branches.map((b) => h_flex().id(`branch-${b}`).h(26).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.setBranch(b, cx))
+            .child(div().flex_1().min_w(0).truncate().text_size(12).child(b))
+            .when(b === this.current, (e) => e.child(div().text_size(10.5).text_color(t.dim).child("checked out")))
+            .when(b === this.base, (e) => e.child(div().text_size(10.5).text_color(t.dim).child("base")))
+            .child(b === this.branch ? svg(`${ICONS}/check.svg`).size(12).text_color(t.accent) : div().w(12)))))
+        .child(Scrollbar.vertical("branch-list").absolute().inset_0()));
   }
 
   agentPicker(t) {
@@ -853,14 +855,16 @@ export default class Review extends View {
     const list = this.agentList;
     return Popover.new("agents").open(this.choosing === "agents").on_open_change((open, cx) => this.openAgents(open, cx))
       .trigger(box)
-      .content(v_flex().id("agent-list").mt(4).min_w(240).max_h(320).overflow_y_scrollbar().p(4).gap(1).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
-        .child(div().px(8).py(4).text_size(11).text_color(t.dim).child(this.mode === "branch" ? `Review ${this.branch} with…`
-          : this.mode === "uncommitted" ? "Review the uncommitted changes with…" : `Review ${plural(this.units.length, "commit")} with…`))
-        .when(list === null, (e) => e.child(div().px(8).py(6).text_size(12).text_color(t.dim).child("Looking for agents…")))
-        .when(Array.isArray(list) && !list.length, (e) => e.child(div().px(8).py(6).text_size(12).text_color(t.dim).child("No agent is installed here")))
-        .children((list ?? []).map((a) => h_flex().id(`agent-${a.key}`).h(28).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => this.startReview(a, cx))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).child(a.name)))));
+      .content(v_flex().relative().mt(4).min_w(240).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
+        .child(v_flex().id("agent-list").max_h(320).overflow_y_scroll().p(4).gap(1)
+          .child(div().px(8).py(4).text_size(11).text_color(t.dim).child(this.mode === "branch" ? `Review ${this.branch} with…`
+            : this.mode === "uncommitted" ? "Review the uncommitted changes with…" : `Review ${plural(this.units.length, "commit")} with…`))
+          .when(list === null, (e) => e.child(div().px(8).py(6).text_size(12).text_color(t.dim).child("Looking for agents…")))
+          .when(Array.isArray(list) && !list.length, (e) => e.child(div().px(8).py(6).text_size(12).text_color(t.dim).child("No agent is installed here")))
+          .children((list ?? []).map((a) => h_flex().id(`agent-${a.key}`).h(28).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.startReview(a, cx))
+            .child(div().flex_1().min_w(0).truncate().text_size(12).child(a.name)))))
+        .child(Scrollbar.vertical("agent-list").absolute().inset_0()));
   }
 
   commitStrip(t) {
