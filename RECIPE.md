@@ -135,11 +135,16 @@ there are none.
   <file>:<line>".
 - The panel reloads git state every 10 seconds, and the threads whenever their
   folder changes (on this machine; a remote space waits for the timer).
+- Another mode, branch or commit loads at once, even while a reload runs: the
+  running one is abandoned. The file list shows before the first diff is read.
+  In Branch and Commits mode the diffs of the next three files not viewed yet
+  are read ahead, so they open without waiting.
 
 ## Built from
 
 - `mods/commit-review/main.js`: the panel, the switch strip and the entry of
-  the dialog. `git.js`: git reads (`rev-parse`, `for-each-ref`, `merge-base`,
+  the dialog. `git.js`: git reads (`rev-parse`, `for-each-ref` and
+  `symbolic-ref` for the branches and the base, `merge-base`,
   `log -z --raw --no-abbrev --no-renames --diff-merges=first-parent` for the
   commits, their messages and their files,
   `diff --raw --numstat -z --no-abbrev`, `diff` of one file; for Uncommitted
@@ -165,6 +170,14 @@ there are none.
 
 ## Watch out
 
+- On a remote space every `exec` costs a network round trip, far more than the
+  command itself. Start reads that do not need each other's result together,
+  and run a command through `git.fixed` when it names only object ids: its
+  output is remembered (up to about 32 million characters, shared by the panel and
+  the reader). Never use `git.fixed` with a ref or the working tree, or changes
+  there stop showing.
+- Start the repository and branch reads of a load before the store's: a host can
+  queue commands beyond the first few, and everything else waits for those two.
 - A read of the store can return after a later one, or without a tick that was
   clicked while it ran. Read it with `readStore` and show it with `applyStore`,
   which handle both.

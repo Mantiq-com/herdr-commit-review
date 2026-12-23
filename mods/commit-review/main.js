@@ -36,7 +36,7 @@ import { spaces, panes, focused, theme, settings, nextCommand, props, shared, se
 import { languageOf } from "./highlight.js";
 import { palette } from "./palette.js";
 import { SendDialog } from "./dialog.js";
-import { gitIn, repoOf, branchesOf, baseOf, commitsOf, commitsByHash, emptyTreeOf, headOf, filesOf, uncommittedOf, diffOf, oldLinesOf } from "./git.js";
+import { gitIn, repoOf, refsOf, mergeOf, commitsOf, commitsByHash, emptyTreeOf, headOf, filesOf, uncommittedOf, diffOf, oldLinesOf } from "./git.js";
 import { loadThreads, loadViewed, addThread, reply, resolve, reopen, editComment, deleteComment, publish, setViewed, unsetViewed } from "./store.js";
 import { Ticks } from "./ticks.js";
 import { diffRows, anchorOf, place, expand, revealOf, addRange, MORE_LINES } from "./diff.js";
@@ -56,6 +56,12 @@ const MESSAGE_LINES = 8;
 // The fixed parts of a thread card's height, px: its margins, padding and
 // border; one small text line; the gap between its children.
 const CARD_FRAME = 24, SMALL_LINE = 15, CARD_GAP = 4;
+// How many of the next unviewed files' diffs are read before they are opened.
+const READ_NEXT = 3;
+
+// A read started before its result is needed: a failure is reported where the
+// result is awaited, and nowhere when nothing needs it after all.
+const early = (read) => { read.catch(() => {}); return read; };
 
 // The folder and machine the panel reviews: those of the focused terminal,
 // and that terminal's pane (the reader pane opens beside it). A focused mod
@@ -153,6 +159,7 @@ export default class Review extends View {
     this.gen = 0;
     this.picked = null;
     this.ticks = new Ticks();
+    this.running = new Map();
     this.reset();
     this.refresh(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
@@ -175,7 +182,7 @@ export default class Review extends View {
     this.units = []; this.threads = []; this.viewed = {}; this.seen = null; this.watched = null;
     this.open = null; this.closed = false; this.choosing = null; this.agentList = null; this.expanded = new Set();
     this.lines = null; this.linesPath = null; this.rows = []; this.index = new Map(); this.items = []; this.sizes = []; this.diffWidth = 0; this.gutter = 30;
-    this.raw = null; this.gaps = []; this.oldText = null; this.revealed = new Map();
+    this.raw = null; this.gaps = []; this.revealed = new Map();
     this.composer = null; this.note?.set_value(""); this.noteText = "";
   }
 
@@ -186,39 +193,58 @@ export default class Review extends View {
     return JSON.stringify(f?.path ? [f.repo.id, f.unit.key, f.path] : null);
   }
 
+  // Starts a load, unless the one that runs reads the same: it is then followed
+  // by another. A change of what is reviewed does not wait for the running load,
+  // which stops at its next step (outdated).
   refresh(cx) {
-    if (this.loading) { this.again = true; return; }
     const { cwd, on } = location(), context = this.contextKey();
+    if (this.loading?.context === context && this.loading.gen === this.gen) { this.again = true; return; }
     if (this.reader) this.context = context;
     else {
       if (context !== this.context) { this.context = context; this.reset(); }
       if (!cwd) return;
     }
-    this.loading = true;
-    const gen = this.gen;
+    const job = { context, gen: this.gen };
+    this.loading = job; this.again = false;
     cx.spawn(async (cx) => {
-      try { await (this.reader ? this.loadReader(shared(FOLLOW), context, cx) : this.load(cwd, on, context, gen, cx)); }
-      catch (e) { if (this.contextKey() === context) this.error = String(e?.message ?? e); }
+      try { await (this.reader ? this.loadReader(shared(FOLLOW), job, cx) : this.load(cwd, on, job, cx)); }
+      catch (e) { if (!this.outdated(job)) this.error = String(e?.message ?? e); }
       finally {
-        this.loading = false;
-        cx.notify();
-        if (this.again) { this.again = false; this.refresh(cx); }
+        if (this.loading === job) {
+          this.loading = null;
+          cx.notify();
+          if (this.again) this.refresh(cx);
+        }
       }
     });
   }
 
-  // Reads everything the panel shows. A change the person made while it ran
-  // (another branch, mode or selection) makes it start over instead.
-  async load(cwd, on, context, gen, cx) {
-    const stale = () => key() !== context || gen !== this.gen;
-    const repo = await repoOf(cwd, on);
-    if (stale()) { this.again = true; return; }
+  // Whether what a load reads is no longer what the panel shows. Without a
+  // newer load yet, one follows.
+  outdated(job) {
+    if (this.loading !== job) return true;
+    const changed = this.contextKey() !== job.context || this.gen !== job.gen;
+    if (changed) this.again = true;
+    return changed;
+  }
+
+  // Reads everything the panel shows. Each await can cost a network round trip,
+  // so reads that do not need each other's result start together.
+  async load(cwd, on, job, cx) {
+    // The first three, which everything else waits for, start at once: a host
+    // can queue what exceeds a few commands, and must not queue these.
+    const at = gitIn(cwd, on, this.running), repoRead = early(repoOf(cwd, on));
+    const refsRead = early(refsOf(at, typeof props()?.base === "string" ? props().base : null));
+    const storeRead = this.readStore(cwd, on, repoRead);
+    this.readAhead();
+    const repo = await repoRead;
+    if (this.outdated(job)) return;
     if (!repo) { this.reset(); this.error = "Not a git repository"; return; }
-    const id = `${on ?? ""}:${repo.root}`, same = this.repo?.id === id, git = gitIn(repo.root, on);
-    const saved = (shared(VIEW) ?? {})[id] ?? {};
-    const { branches, current } = await branchesOf(git);
+    const id = `${on ?? ""}:${repo.root}`, same = this.repo?.id === id, git = gitIn(repo.root, on, this.running);
+    const saved = (shared(VIEW) ?? {})[id] ?? {}, emptyTreeRead = early(emptyTreeOf(git));
+    const { tips, current, base, baseTip } = await refsRead, branches = [...tips.keys()];
+    if (this.outdated(job)) return;
     if (!branches.length) { this.reset(); this.error = "This repository has no commits yet"; return; }
-    const { base, ref } = await baseOf(git, typeof props()?.base === "string" ? props().base : null);
 
     // Git Graph's "Review commit" for this repository shows that commit alone.
     // The request is cleared only by a load that is not stale, so it is never lost.
@@ -226,15 +252,21 @@ export default class Review extends View {
     const asked = request && request.root === repo.root && (request.on ?? null) === (on ?? null) ? request.commits : null;
 
     let branch = same ? this.branch : saved.branch ?? current;
-    if (!branches.includes(branch)) branch = current ?? branches[0];
-    const { tip, merge, commits } = await commitsOf(git, branch, ref);
+    if (!tips.has(branch)) branch = tips.has(current) ? current : branches[0];
+    let mode = asked ? "commits" : same ? this.mode : saved.mode ?? null;
+    const head = mode === "uncommitted" ? tips.get(current) ?? await headOf(git) : null;
+    const uncommittedRead = mode === "uncommitted" ? early(uncommittedOf(git, head)) : null;
+    const tip = tips.get(branch), merge = await mergeOf(git, tip, baseTip);
+    mode ??= merge ? "branch" : "commits";
+    if (mode === "branch" && !merge) mode = "commits";
+    if (mode === "branch") early(filesOf(git, merge, tip));
+    const commits = await commitsOf(git, tip, merge);
     const strip = new Set(commits.map((c) => c.sha));
-    let mode = same ? this.mode : saved.mode ?? (merge ? "branch" : "commits");
     let selected = same ? this.selected : saved.selected ?? null;
     let extraShas = same ? this.extra.map((c) => c.sha) : [];
-    if (asked) { mode = "commits"; selected = asked; extraShas = asked.filter((s) => !strip.has(s)); }
-    if (mode === "branch" && !merge) mode = "commits";
+    if (asked) { selected = asked; extraShas = asked.filter((s) => !strip.has(s)); }
     const extra = await commitsByHash(git, extraShas);
+    if (this.outdated(job)) return;
     // Listed commits that share a `change` keep their own ticks and threads.
     const changes = new Map();
     for (const c of [...extra, ...commits]) changes.set(c.change, (changes.get(c.change) ?? 0) + 1);
@@ -243,12 +275,11 @@ export default class Review extends View {
     if (selected) selected = selected.filter((s) => known.has(s));
     if (mode === "commits" && selected === null) selected = commits.length ? [commits[0].sha] : [];
 
-    const emptyTree = same && this.emptyTree ? this.emptyTree : await emptyTreeOf(git);
+    const emptyTree = await emptyTreeRead;
     // `match`: which threads a unit shows (threadsOn). A branch also shows the
     // threads written on its commits and on its uncommitted work; a commit
     // thread matches by hash, or by `change` once the commit was amended or
     // rebased. The uncommitted unit compares the working tree (`to` null) to HEAD.
-    const head = mode === "uncommitted" ? await headOf(git) : null;
     const units = mode === "uncommitted"
       ? [{ key: "uncommitted", target: { kind: "uncommitted", worktree: repo.root, branch: current, head }, from: head, to: null, label: "Uncommitted changes", match: { worktree: repo.root, commits: [], changes: [] } }]
       : mode === "branch"
@@ -258,21 +289,23 @@ export default class Review extends View {
         from: c.parents[0] ?? emptyTree, to: c.sha, label: `${c.short} ${c.subject}`, match: { commits: [c.sha], changes: [c.change] },
         message: { short: c.short, author: c.author, time: c.time, text: c.body ? `${c.subject}\n\n${c.body}` : c.subject },
       }));
-    const lists = await Promise.all(units.map((u) => u.to === null ? uncommittedOf(git, u.from) : filesOf(git, u.from, u.to)));
+    const lists = await Promise.all(units.map((u) => u.to === null ? uncommittedRead : filesOf(git, u.from, u.to)));
     units.forEach((u, i) => { u.files = lists[i].files; u.limited = lists[i].limited; });
-
-    const store = await this.readStore(repo.root, on);
-    if (stale()) { this.again = true; return; }
+    const store = await storeRead;
+    if (this.outdated(job)) return;
 
     if (!same) { this.reset(); }
+    const before = this.fileOf(this.open)?.file;
     if (request) {
       setShared(REQUEST, null);
       if (!asked) this.note_ = `Git Graph asked to review a commit of ${request.root}, but this panel shows ${repo.root}`;
     }
     Object.assign(this, { repo: { ...repo, id }, on, git, branches, current, branch, base, merge, tip, commits, extra, mode, selected, units, emptyTree, error: null });
     this.applyStore(store, cx);
-    if (asked) { this.remember(); this.open = null; this.closed = false; }
+    if (asked) { this.remember(); this.open = null; this.closed = false; this.setLines([]); }
     if (this.open && !this.fileOf(this.open)) { this.open = null; this.setLines([]); }
+    // An untracked file's lines are counted with its diff (loadDiff): the last count shows until then.
+    if (this.open && before?.untracked) this.fileOf(this.open).file.add = before.add;
     // A commit just picked opens on its first file, so its message shows at
     // once; otherwise the first unit's first file opens.
     if (!this.open && !this.closed) {
@@ -280,26 +313,50 @@ export default class Review extends View {
       if (u) this.open = { unit: u.key, path: u.files[0].path };
     }
     this.picked = null;
-    if (this.open) await this.loadDiff(context);
-    else this.setLines([]);
+    if (!this.open) this.setLines([]);
+    // The files show, and the reader pane starts its own load, before the diff is read.
     this.rebuild();
     this.follow();
+    cx.notify();
+    await this.loadDiff(job.context);
+    this.rebuild();
+    this.readNext();
+  }
+
+  // Reads the files of what was reviewed last beside the refs: most loads show
+  // the same again, or a commit picked from the list, and `load` then finds them read.
+  readAhead() {
+    if (!this.repo) return;
+    const picked = this.mode === "commits" ? [...this.extra, ...this.commits].filter((c) => this.selected?.includes(c.sha)) : [];
+    for (const c of picked) early(filesOf(this.git, c.parents[0] ?? this.emptyTree, c.sha));
+    if (this.mode === "branch" && this.merge) early(filesOf(this.git, this.merge, this.tip));
+  }
+
+  // Reads the diffs of the next files not viewed yet, so that they open at
+  // once. The working tree's can change at any time, so those are not read.
+  readNext() {
+    if (!this.open) return;
+    for (const { u, f } of this.unviewed().slice(0, READ_NEXT)) if (u.to !== null) {
+      early(diffOf(this.git, u.from, u.to, f));
+      early(oldLinesOf(this.git, f));
+    }
   }
 
   // The reader pane's load: the file the panel has open (FOLLOW), its threads
   // and its diff, else the selected commits' messages. Another file closes a
   // new comment; a thread stays open.
-  async loadReader(follow, context, cx) {
+  async loadReader(follow, job, cx) {
     if (!follow?.path) { this.reset(); this.units = follow?.units ?? []; this.rebuild(); return; }
     const { repo, unit, path } = follow;
     if (this.repo?.id !== repo.id) this.reset();
-    const open = this.open?.unit === unit.key && this.open?.path === path ? this.open : { unit: unit.key, path };
-    if (open !== this.open && this.composer && this.composer.kind !== "thread") this.closeComposer();
-    Object.assign(this, { repo, on: repo.on, git: gitIn(repo.root, repo.on), units: [unit], open, closed: false, error: null });
-    const store = await this.readStore(repo.root, repo.on);
-    if (this.contextKey() !== context) { this.again = true; return; }
-    this.applyStore(store, cx);
-    await this.loadDiff(context);
+    const moved = this.open?.unit !== unit.key || this.open?.path !== path, open = moved ? { unit: unit.key, path } : this.open;
+    if (moved && this.composer && this.composer.kind !== "thread") this.closeComposer();
+    Object.assign(this, { repo, on: repo.on, git: gitIn(repo.root, repo.on, this.running), units: [unit], open, closed: false, error: null });
+    if (moved) this.setLines([]);
+    await Promise.all([
+      this.loadDiff(job.context).then(() => cx.notify()),
+      this.readStore(repo.root, repo.on).then((store) => { if (!this.outdated(job)) this.applyStore(store, cx); }),
+    ]);
     this.rebuild();
   }
 
@@ -357,11 +414,12 @@ export default class Review extends View {
     cx.notify();
   }
 
-  // The threads and the Viewed ticks, read together, or the `error` of reading them.
-  async readStore(root, on) {
-    const read = this.ticks.start();
+  // The threads and the Viewed ticks, read together (the ticks once `first` has
+  // answered), or the `error` of reading them.
+  async readStore(root, on, first = null) {
+    const read = this.ticks.start(), ticks = () => loadViewed(root, on);
     try {
-      const [{ threads, store }, viewed] = await Promise.all([loadThreads(root, on), loadViewed(root, on)]);
+      const [{ threads, store }, viewed] = await Promise.all([loadThreads(root, on), first ? first.then(ticks) : ticks()]);
       return { read, threads, store, viewed };
     } catch (e) { return { read, error: String(e?.message ?? e) }; }
   }
@@ -401,23 +459,14 @@ export default class Review extends View {
   async loadDiff(context) {
     const found = this.fileOf(this.open), open = this.open;
     if (!found) return;
-    let lines;
-    try { lines = await diffOf(this.git, found.unit.from, found.unit.to, found.file); }
-    catch (e) { lines = [`Cannot show this diff: ${e?.message ?? e}`]; }
+    const { unit, file } = found;
+    const [lines, old] = await Promise.all([
+      diffOf(this.git, unit.from, unit.to, file).catch((e) => [`Cannot show this diff: ${e?.message ?? e}`]),
+      oldLinesOf(this.git, file).catch((e) => { this.note_ = `Cannot show the lines around the changes: ${e?.message ?? e}`; return null; }),
+    ]);
     // git counts no lines of an untracked file: its diff does, as in Herdr's Changes panel.
-    if (found.file.untracked) found.file.add = lines.filter((l) => l[0] === "+").length;
-    let old = null;
-    try { old = await this.oldOf(found.file); }
-    catch (e) { this.note_ = `Cannot show the lines around the changes: ${e?.message ?? e}`; }
-    if (this.contextKey() === context && this.open === open) this.setLines(lines, found.file.path, old);
-  }
-
-  // The open file's old lines, kept by blob so that the timer's reloads do not read them again.
-  async oldOf(file) {
-    if (this.oldText?.blob === file.oldBlob) return this.oldText.lines;
-    const lines = await oldLinesOf(this.git, file);
-    if (lines) this.oldText = { blob: file.oldBlob, lines };
-    return lines;
+    if (file.untracked) file.add = lines.filter((l) => l[0] === "+").length;
+    if (this.contextKey() === context && this.open === open) this.setLines(lines, file.path, old);
   }
 
   // `old`: the file's lines before the change, which the person can reveal around the hunks.
@@ -686,13 +735,16 @@ export default class Review extends View {
     cx.notify();
   }
 
-  nextUnviewed(cx) {
+  // The files not viewed yet: those after the open file, then those before it.
+  unviewed() {
     const all = this.units.flatMap((u) => u.files.map((f) => ({ u, f })));
     const at = all.findIndex(({ u, f }) => this.open?.unit === u.key && this.open?.path === f.path);
-    for (let k = 1; k <= all.length; k++) {
-      const { u, f } = all[(at + k + all.length) % all.length];
-      if (this.viewState(u, f) !== "yes") { this.show(u.key, f.path, cx); return; }
-    }
+    return [...all.slice(at + 1), ...all.slice(0, at + 1)].filter(({ u, f }) => this.viewState(u, f) !== "yes");
+  }
+
+  nextUnviewed(cx) {
+    const [next] = this.unviewed();
+    if (next) this.show(next.u.key, next.f.path, cx);
   }
 
   // Shows a file's diff; `pick` is the file list's click, which also hides it again.
@@ -702,7 +754,7 @@ export default class Review extends View {
     this.rebuild();
     this.follow();
     const context = this.context;
-    cx.spawn(async (cx) => { await this.loadDiff(context); this.rebuild(); cx.notify(); });
+    cx.spawn(async (cx) => { await this.loadDiff(context); this.rebuild(); cx.notify(); this.readNext(); });
     cx.notify();
   }
 

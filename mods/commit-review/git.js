@@ -1,6 +1,8 @@
 // The git reads of the Review panel. Every command runs on the space's machine
 // and only reads: the flags keep git from taking the index lock or refreshing
 // the index, which would get in the way of the agents' own git commands.
+// On another machine each command takes a network round trip, far longer than
+// git itself: commands that do not need each other's output run together.
 import { exec } from "herdr";
 
 export const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -10,8 +12,42 @@ const BRANCH_COMMITS = 200, BASE_COMMITS = 50;
 // Limits, so that one huge file or commit cannot stall the panel.
 const MAX_FILES = 1000, MAX_LINES = 1500, MAX_LINE = 4000;
 
-export function gitIn(root, on) {
-  return (args) => exec("git", [...READ, ...args], { cwd: root, on });
+// The results `fixed` remembers by command, oldest use first, up to this many
+// characters. The panel and the reader pane share them.
+const KEPT_CHARS = 32 * 1024 * 1024;
+const kept = new Map();
+let keptChars = 0;
+
+function keep(key, result) {
+  if (kept.has(key)) return;
+  kept.set(key, result);
+  keptChars += result.stdout.length;
+  for (const [k, r] of kept) {
+    if (keptChars <= KEPT_CHARS) break;
+    kept.delete(k);
+    keptChars -= r.stdout.length;
+  }
+}
+
+/** Runs git in `root` on the machine `on`. `fixed` runs a command once and
+ *  remembers its output: only for commands that name objects by their id, not
+ *  by a ref or the working tree, since those always print the same. `running`
+ *  holds the `fixed` commands that have not answered yet, so that one started
+ *  early is waited for instead of run again. Each copy of the mod has its own:
+ *  a command never answers once the copy that ran it is closed. */
+export function gitIn(root, on, running = new Map()) {
+  const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+  git.fixed = async (args) => {
+    const key = [on ?? "", root, ...args].join("\0"), known = kept.get(key);
+    if (known) { kept.delete(key); kept.set(key, known); return known; }
+    if (!running.has(key)) running.set(key, git(args));
+    try {
+      const result = await running.get(key);
+      if (result.code === 0) keep(key, result);
+      return result;
+    } finally { running.delete(key); }
+  };
+  return git;
 }
 
 async function out(git, args) {
@@ -33,23 +69,27 @@ export async function repoOf(cwd, on) {
   return { root, common };
 }
 
-/** Local branch names, and the checked-out one (null when HEAD is detached). */
-export async function branchesOf(git) {
-  const list = (await must(git, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])).split("\n").filter(Boolean);
-  return { branches: list, current: await out(git, ["symbolic-ref", "-q", "--short", "HEAD"]) };
-}
+const HEADS = "refs/heads/", ORIGIN = "refs/remotes/origin/";
 
-/** The branch reviews compare against: `preferred` (the mod's `base` prop), else
- *  origin/HEAD's branch, else main, else master; with the ref that names it here
- *  (the local branch, else origin's copy). The same order as `herdr-review`. */
-export async function baseOf(git, preferred) {
-  let base = preferred || null;
-  if (!base) { const h = await out(git, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]); if (h) base = h.replace(/^refs\/remotes\/origin\//, ""); }
-  if (!base) for (const b of ["main", "master"]) { if (await out(git, ["rev-parse", "--verify", "-q", `refs/heads/${b}`]) !== null) { base = b; break; } }
-  if (!base) return { base: null, ref: null };
-  if (await out(git, ["rev-parse", "--verify", "-q", `refs/heads/${base}`]) !== null) return { base, ref: base };
-  if (await out(git, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${base}`]) !== null) return { base, ref: `origin/${base}` };
-  return { base, ref: null };
+/** The local branches and their tips (name -> commit), the checked-out one
+ *  (null when HEAD is detached), and the branch reviews compare against:
+ *  `preferred` (the mod's `base` prop), else origin/HEAD's branch, else main,
+ *  else master. `baseTip` is that branch's commit, from the local branch, else
+ *  from origin's copy, else null. The same order as `herdr-review`. */
+export async function refsOf(git, preferred) {
+  const list = (await must(git, ["for-each-ref", "--format=%(objectname)%09%(HEAD)%09%(refname)%09%(symref)", HEADS, `${ORIGIN}HEAD`, ...(preferred ? [ORIGIN + preferred] : [])]))
+    .split("\n").filter(Boolean).map((line) => line.split("\t"));
+  // The list leaves out a HEAD that names no commit yet or no branch, and an
+  // origin/HEAD whose branch is gone: only then does git have to be asked again.
+  const [head, originHead] = await Promise.all([
+    list.find(([, mark]) => mark === "*")?.[2] ?? out(git, ["symbolic-ref", "-q", "HEAD"]),
+    preferred ? null : list.find(([, , name]) => name === `${ORIGIN}HEAD`)?.[3] ?? out(git, ["symbolic-ref", "-q", `${ORIGIN}HEAD`]),
+  ]);
+  const refs = new Map(list.map(([sha, , name]) => [name, sha]));
+  const tips = new Map([...refs].filter(([name]) => name.startsWith(HEADS)).map(([name, sha]) => [name.slice(HEADS.length), sha]));
+  const base = preferred || originHead?.replace(ORIGIN, "") || ["main", "master"].find((b) => tips.has(b)) || null;
+  const baseTip = base && (tips.get(base) ?? refs.get(preferred ? ORIGIN + preferred : `${ORIGIN}HEAD`) ?? null);
+  return { tips, current: head?.replace(HEADS, "") ?? null, base, baseTip };
 }
 
 /** Commits as LOG prints them: each record, then the commit's files with their
@@ -75,33 +115,32 @@ function parseLog(stdout) {
 const LOG = ["log", "-z", "--raw", "--no-abbrev", "--no-renames", "--diff-merges=first-parent",
   `--format=${RECORD}%H${SEP}%h${SEP}%s${SEP}%an${SEP}%ae${SEP}%at${SEP}%P${SEP}%b`];
 
-/** A branch's tip, its merge base with the base (null when it is the base or
- *  has nothing of its own), and its commits, newest first. */
-export async function commitsOf(git, branch, baseRef) {
-  const tip = await out(git, ["rev-parse", "--verify", "-q", `refs/heads/${branch}^{commit}`]);
-  if (!tip) throw new Error(`branch ${branch} does not exist`);
-  let merge = null;
-  if (baseRef) {
-    merge = await out(git, ["merge-base", baseRef, tip]);
-    if (merge === tip) merge = null;
-  }
-  const commits = parseLog(await must(git, merge ? [...LOG, `--max-count=${BRANCH_COMMITS}`, `${merge}..${tip}`] : [...LOG, `--max-count=${BASE_COMMITS}`, tip]));
-  return { tip, merge, commits };
+/** The merge base of a branch's tip and the base's, or null when the branch is
+ *  the base or has nothing of its own. */
+export async function mergeOf(git, tip, baseTip) {
+  if (!baseTip || baseTip === tip) return null;
+  const merge = await out(git.fixed, ["merge-base", baseTip, tip]);
+  return merge === tip ? null : merge;
+}
+
+/** A branch's commits since `merge` (null: the latest on it), newest first. */
+export async function commitsOf(git, tip, merge) {
+  return parseLog(await must(git.fixed, merge ? [...LOG, `--max-count=${BRANCH_COMMITS}`, `${merge}..${tip}`] : [...LOG, `--max-count=${BASE_COMMITS}`, tip]));
 }
 
 /** Commits by hash, for selected commits that are not in the strip (a Git Graph
  *  request). A hash this repository does not have is left out, because one
  *  unknown hash makes `git log` fail for all of them. */
 export async function commitsByHash(git, shas) {
-  const known = [];
-  for (const sha of shas) if (await out(git, ["rev-parse", "--verify", "-q", `${sha}^{commit}`]) !== null) known.push(sha);
-  return known.length ? parseLog(await must(git, [...LOG, "--no-walk=unsorted", ...known])) : [];
+  const found = await Promise.all(shas.map((sha) => out(git.fixed, ["rev-parse", "--verify", "-q", `${sha}^{commit}`])));
+  const known = found.filter((sha) => sha !== null);
+  return known.length ? parseLog(await must(git.fixed, [...LOG, "--no-walk=unsorted", ...known])) : [];
 }
 
 /** The empty tree's id, which a root commit is compared to. Asked of git, so
  *  SHA-256 repositories get theirs. */
 export async function emptyTreeOf(git) {
-  return (await must(git, ["hash-object", "-t", "tree", "/dev/null"])).trim();
+  return (await must(git.fixed, ["hash-object", "-t", "tree", "/dev/null"])).trim();
 }
 
 /** HEAD's commit, or null before the first commit. */
@@ -133,7 +172,7 @@ const byPath = (files) => [...files].sort((a, b) => a.path.localeCompare(b.path)
 
 /** The files that differ between two commits, by path. */
 export async function filesOf(git, from, to) {
-  const all = byPath(parseDiff(await must(git, ["diff", "--raw", "--numstat", "-z", "--no-renames", "--no-abbrev", from, to])).values());
+  const all = byPath(parseDiff(await must(git.fixed, ["diff", "--raw", "--numstat", "-z", "--no-renames", "--no-abbrev", from, to])).values());
   return { files: all.slice(0, MAX_FILES), limited: all.length > MAX_FILES };
 }
 
@@ -157,10 +196,12 @@ async function hashesOf(git, paths) {
  *  content now (a deleted file's is "deleted"), so a tick reads "changed"
  *  after the next edit. Untracked files have no line counts. */
 export async function uncommittedOf(git, head) {
-  const status = (await must(git, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])).split("\0").filter(Boolean);
-  const diff = parseDiff(await must(git, ["diff", "--raw", "--numstat", "-z", "--no-renames", "--no-abbrev", head]));
-  const files = [];
-  for (const entry of status) {
+  const [status, changed] = await Promise.all([
+    must(git, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]),
+    must(git, ["diff", "--raw", "--numstat", "-z", "--no-renames", "--no-abbrev", head]),
+  ]);
+  const diff = parseDiff(changed), files = [];
+  for (const entry of status.split("\0").filter(Boolean)) {
     const xy = entry.slice(0, 2), path = entry.slice(3), untracked = xy === "??", d = diff.get(path);
     // Staged, then deleted again: nothing differs from HEAD.
     if (!d && !untracked) continue;
@@ -187,7 +228,7 @@ export async function diffOf(git, from, to, file) {
   const args = to !== null ? ["diff", ...DIFF, from, to, "--", file.path]
     : file.untracked ? ["diff", "--no-index", ...DIFF, "--", "/dev/null", file.path]
     : ["diff", ...DIFF, from, "--", file.path];
-  const r = await git(args);
+  const r = await (to !== null ? git.fixed : git)(args);
   // `diff --no-index` exits 1 when the two differ, which they always do here.
   if (r.code !== 0 && !(file.untracked && r.code === 1)) throw new Error(`git diff: ${(r.stderr || r.stdout).trim()}`);
   const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
@@ -201,7 +242,7 @@ export async function diffOf(git, from, to, file) {
  *  submodule). */
 export async function oldLinesOf(git, file) {
   if (file.status !== "M" || file.binary || file.newMode === "160000") return null;
-  const lines = (await must(git, ["cat-file", "blob", file.oldBlob])).split("\n");
+  const lines = (await must(git.fixed, ["cat-file", "blob", file.oldBlob])).split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
   return lines.map(cut);
 }
