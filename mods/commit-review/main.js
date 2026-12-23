@@ -1,8 +1,9 @@
 // Commit review: work reviewed like a pull request, in threads that coding
 // agents read and answer. Branch mode shows everything a branch adds since it
 // left its base (merge base to tip); Commits mode shows each selected commit
-// as its own diff; Uncommitted mode shows the working tree against HEAD. Every
-// file has a Viewed tick, which clears itself when the file changes again.
+// as its own diff; Uncommitted mode shows the working tree of the worktree the
+// branch is checked out in, against its HEAD. Every file has a Viewed tick,
+// which clears itself when the file changes again.
 //
 // The mod is a panel of its own, or the "Review" half of a Changes panel: a
 // layout column with a switch strip (this mod again, with props
@@ -36,7 +37,7 @@ import { spaces, panes, focused, theme, settings, nextCommand, props, shared, se
 import { languageOf } from "./highlight.js";
 import { palette } from "./palette.js";
 import { SendDialog } from "./dialog.js";
-import { gitIn, repoOf, refsOf, mergeOf, commitsOf, commitsByHash, emptyTreeOf, headOf, filesOf, uncommittedOf, diffOf, oldLinesOf } from "./git.js";
+import { gitIn, repoOf, refsOf, worktreesOf, worktreeOf, mergeOf, commitsOf, commitsByHash, emptyTreeOf, headOf, filesOf, uncommittedOf, diffOf, oldLinesOf } from "./git.js";
 import { loadThreads, loadViewed, addThread, reply, resolve, reopen, editComment, deleteComment, publish, setViewed, unsetViewed } from "./store.js";
 import { Ticks } from "./ticks.js";
 import { diffRows, anchorOf, place, expand, revealOf, addRange, MORE_LINES } from "./diff.js";
@@ -176,7 +177,7 @@ export default class Review extends View {
 
   reset() {
     this.repo = null; this.on = null; this.git = null; this.error = null; this.storeError = null; this.note_ = null;
-    this.branches = []; this.current = null; this.branch = null; this.base = null; this.merge = null; this.tip = null;
+    this.branches = []; this.worktrees = new Map(); this.current = null; this.branch = null; this.base = null; this.merge = null; this.tip = null;
     this.commits = []; this.extra = []; this.emptyTree = null;
     this.mode = "branch"; this.selected = null; this.lastClicked = null; this.showCommits = false;
     this.units = []; this.threads = []; this.viewed = {}; this.seen = null; this.watched = null;
@@ -231,10 +232,10 @@ export default class Review extends View {
   // Reads everything the panel shows. Each await can cost a network round trip,
   // so reads that do not need each other's result start together.
   async load(cwd, on, job, cx) {
-    // The first three, which everything else waits for, start at once: a host
+    // The first ones, which everything else waits for, start at once: a host
     // can queue what exceeds a few commands, and must not queue these.
     const at = gitIn(cwd, on, this.running), repoRead = early(repoOf(cwd, on));
-    const refsRead = early(refsOf(at, typeof props()?.base === "string" ? props().base : null));
+    const refsRead = early(refsOf(at, typeof props()?.base === "string" ? props().base : null)), worktreesRead = early(worktreesOf(at));
     const storeRead = this.readStore(cwd, on, repoRead);
     this.readAhead();
     const repo = await repoRead;
@@ -242,7 +243,7 @@ export default class Review extends View {
     if (!repo) { this.reset(); this.error = "Not a git repository"; return; }
     const id = `${on ?? ""}:${repo.root}`, same = this.repo?.id === id, git = gitIn(repo.root, on, this.running);
     const saved = (shared(VIEW) ?? {})[id] ?? {}, emptyTreeRead = early(emptyTreeOf(git));
-    const { tips, current, base, baseTip } = await refsRead, branches = [...tips.keys()];
+    const { tips, current, base, baseTip } = await refsRead, worktrees = await worktreesRead, branches = [...tips.keys()];
     if (this.outdated(job)) return;
     if (!branches.length) { this.reset(); this.error = "This repository has no commits yet"; return; }
 
@@ -254,8 +255,9 @@ export default class Review extends View {
     let branch = same ? this.branch : saved.branch ?? current;
     if (!tips.has(branch)) branch = tips.has(current) ? current : branches[0];
     let mode = asked ? "commits" : same ? this.mode : saved.mode ?? null;
-    const head = mode === "uncommitted" ? tips.get(current) ?? await headOf(git) : null;
-    const uncommittedRead = mode === "uncommitted" ? early(uncommittedOf(git, head)) : null;
+    const shown = worktreeOf({ worktrees, current }, branch, repo.root);
+    const head = mode === "uncommitted" ? tips.get(shown.branch) ?? await headOf(git) : null;
+    const uncommittedRead = mode === "uncommitted" ? early(uncommittedOf(gitIn(shown.root, on, this.running), head)) : null;
     const tip = tips.get(branch), merge = await mergeOf(git, tip, baseTip);
     mode ??= merge ? "branch" : "commits";
     if (mode === "branch" && !merge) mode = "commits";
@@ -281,7 +283,7 @@ export default class Review extends View {
     // thread matches by hash, or by `change` once the commit was amended or
     // rebased. The uncommitted unit compares the working tree (`to` null) to HEAD.
     const units = mode === "uncommitted"
-      ? [{ key: "uncommitted", target: { kind: "uncommitted", worktree: repo.root, branch: current, head }, from: head, to: null, label: "Uncommitted changes", match: { worktree: repo.root, commits: [], changes: [] } }]
+      ? [{ key: `uncommitted:${shown.root}`, target: { kind: "uncommitted", worktree: shown.root, branch: shown.branch, head }, from: head, to: null, label: `Uncommitted changes on ${shown.branch ?? "a detached HEAD"}`, match: { worktree: shown.root, commits: [], changes: [] } }]
       : mode === "branch"
       ? [{ key: "branch", target: { kind: "branch", branch, base, head: tip }, from: merge, to: tip, label: `${branch} since ${base}`, match: { branch, commits: commits.map((c) => c.sha), changes: commits.map((c) => c.change) } }]
       : [...extra, ...commits].filter((c) => selected.includes(c.sha)).map((c) => ({
@@ -300,7 +302,7 @@ export default class Review extends View {
       setShared(REQUEST, null);
       if (!asked) this.note_ = `Git Graph asked to review a commit of ${request.root}, but this panel shows ${repo.root}`;
     }
-    Object.assign(this, { repo: { ...repo, id }, on, git, branches, current, branch, base, merge, tip, commits, extra, mode, selected, units, emptyTree, error: null });
+    Object.assign(this, { repo: { ...repo, id }, on, git, branches, worktrees, current, branch, base, merge, tip, commits, extra, mode, selected, units, emptyTree, error: null });
     this.applyStore(store, cx);
     if (asked) { this.remember(); this.open = null; this.closed = false; this.setLines([]); }
     if (this.open && !this.fileOf(this.open)) { this.open = null; this.setLines([]); }
@@ -459,10 +461,10 @@ export default class Review extends View {
   async loadDiff(context) {
     const found = this.fileOf(this.open), open = this.open;
     if (!found) return;
-    const { unit, file } = found;
+    const { unit, file } = found, git = unit.to === null ? gitIn(unit.target.worktree, this.on, this.running) : this.git;
     const [lines, old] = await Promise.all([
-      diffOf(this.git, unit.from, unit.to, file).catch((e) => [`Cannot show this diff: ${e?.message ?? e}`]),
-      oldLinesOf(this.git, file).catch((e) => { this.note_ = `Cannot show the lines around the changes: ${e?.message ?? e}`; return null; }),
+      diffOf(git, unit.from, unit.to, file).catch((e) => [`Cannot show this diff: ${e?.message ?? e}`]),
+      oldLinesOf(git, file).catch((e) => { this.note_ = `Cannot show the lines around the changes: ${e?.message ?? e}`; return null; }),
     ]);
     // git counts no lines of an untracked file: its diff does, as in Herdr's Changes panel.
     if (file.untracked) file.add = lines.filter((l) => l[0] === "+").length;
@@ -664,7 +666,8 @@ export default class Review extends View {
         if (!anchor) { this.note_ = "Those lines are no longer in the diff"; cx.notify(); return; }
         where = anchor;
       }
-      job = () => addThread(root, on, { target: unit.target, path: c.path, ...where, text });
+      // An uncommitted thread belongs to the worktree `herdr-review` runs in.
+      job = () => addThread(unit.target.worktree ?? root, on, { target: unit.target, path: c.path, ...where, text });
     }
     this.saving = true; this.note_ = null;
     cx.spawn(async (cx) => {
@@ -860,9 +863,11 @@ export default class Review extends View {
     const f = focused(), commits = this.units.filter((u) => u.commit).map((u) => u.commit);
     if (!f?.space || !this.repo) { this.note_ = "No space is shown"; cx.notify(); return; }
     if (this.mode === "commits" && !commits.length) { this.note_ = "Select the commits to review first"; cx.notify(); return; }
-    const task = reviewTask({ root: this.repo.root, on: this.on, mode: this.mode, branch: this.branch, base: this.base, merge: this.merge, commits });
+    if (this.mode === "uncommitted" && !this.units.length) { this.note_ = "The uncommitted changes are still loading"; cx.notify(); return; }
+    const root = this.mode === "uncommitted" ? this.units[0].target.worktree : this.repo.root;
+    const task = reviewTask({ root, on: this.on, mode: this.mode, branch: this.branch, base: this.base, merge: this.merge, commits });
     const name = this.mode === "branch" ? `Review ${this.branch}` : this.mode === "uncommitted" ? "Review uncommitted" : `Review ${commits.map((c) => c.short).join(" ")}`;
-    run("tab.new", { space: f.space, name: name.slice(0, 40), folder: this.repo.root, argv: agent.run, task });
+    run("tab.new", { space: f.space, name: name.slice(0, 40), folder: root, argv: agent.run, task });
     cx.notify();
   }
 
@@ -893,20 +898,23 @@ export default class Review extends View {
       .child(pill("branch", "Branch", Boolean(this.merge))).child(pill("commits", "Commits", true)).child(pill("uncommitted", "Uncommitted", true));
   }
 
+  // In Uncommitted mode only the branches checked out in a worktree can be picked.
   branchPicker(t) {
+    const uncommitted = this.mode === "uncommitted", branches = uncommitted ? this.branches.filter((b) => this.worktrees.has(b)) : this.branches;
+    const branch = uncommitted ? worktreeOf(this, this.branch, this.repo.root).branch : this.branch;
     const box = h_flex().id("branch-box").h(26).max_w(220).px(8).gap(6).items_center().rounded(6).border_1().border_color(this.choosing === "branch" ? t.accent : t.border).bg(t.raised)
-      .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("The branch whose commits are reviewed")
-      .child(div().min_w(0).truncate().text_size(12).child(this.branch ?? "")).child(svg(`${ICONS}/chevron-down.svg`).size(11).flex_none().text_color(t.dim));
+      .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(uncommitted ? "The branch whose worktree is reviewed" : "The branch whose commits are reviewed")
+      .child(div().min_w(0).truncate().text_size(12).child(branch ?? "")).child(svg(`${ICONS}/chevron-down.svg`).size(11).flex_none().text_color(t.dim));
     return Popover.new("branch").open(this.choosing === "branch").on_open_change((open, cx) => { this.choosing = open ? "branch" : null; cx.notify(); })
       .trigger(box)
       .content(v_flex().relative().mt(4).min_w(220).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md()
         .child(v_flex().id("branch-list").max_h(320).overflow_y_scroll().p(4).gap(1)
-          .children(this.branches.map((b) => h_flex().id(`branch-${b}`).h(26).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+          .children(branches.map((b) => h_flex().id(`branch-${b}`).h(26).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.setBranch(b, cx))
             .child(div().flex_1().min_w(0).truncate().text_size(12).child(b))
-            .when(b === this.current, (e) => e.child(div().text_size(10.5).text_color(t.dim).child("checked out")))
+            .when(b === this.current, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(uncommitted ? "terminal's folder" : "checked out")))
             .when(b === this.base, (e) => e.child(div().text_size(10.5).text_color(t.dim).child("base")))
-            .child(b === this.branch ? svg(`${ICONS}/check.svg`).size(12).text_color(t.accent) : div().w(12)))))
+            .child(b === branch ? svg(`${ICONS}/check.svg`).size(12).text_color(t.accent) : div().w(12)))))
         .child(Scrollbar.vertical("branch-list").absolute().inset_0()));
   }
 
@@ -931,9 +939,9 @@ export default class Review extends View {
 
   commitStrip(t) {
     if (this.mode === "uncommitted") {
-      const head = this.units[0]?.target.head;
+      const unit = this.units[0], head = unit?.target.head, folder = unit?.target.worktree;
       return h_flex().h(28).flex_none().px(12).items_center().border_b(1).border_color(t.border).text_size(11.5).text_color(t.muted)
-        .child(div().min_w(0).truncate().child(`Uncommitted changes on ${this.current ?? "a detached HEAD"}${head ? ` · against HEAD ${head.slice(0, 7)}` : ""}`));
+        .child(div().min_w(0).truncate().child(`${unit?.label ?? "Uncommitted changes"}${head ? ` · against HEAD ${head.slice(0, 7)}` : ""}${folder && folder !== this.repo.root ? ` · in ${folder}` : ""}`));
     }
     const selecting = this.mode === "commits", list = [...this.extra.map((c) => ({ ...c, extra: true })), ...this.commits];
     const count = (this.selected ?? []).length, reviewed = list.filter((c) => this.commitState(c).state === "reviewed").length;
@@ -1230,8 +1238,8 @@ export default class Review extends View {
     return root
       .child(h_flex().h(42).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .when(!this.repo, (e) => e.child(div().font_semibold().child("Review")))
-        // Uncommitted work is always the checked-out branch's: no branch to pick.
-        .when(Boolean(this.repo), (e) => e.child(this.modeSwitch(t)).when(this.mode !== "uncommitted", (e) => e.child(this.branchPicker(t))))
+        // Uncommitted work on a detached HEAD is the terminal's own: no branch to pick.
+        .when(Boolean(this.repo), (e) => e.child(this.modeSwitch(t)).when(this.mode !== "uncommitted" || this.current !== null, (e) => e.child(this.branchPicker(t))))
         .child(div().flex_1())
         .when(Boolean(this.repo), (e) => e.child(this.agentPicker(t))))
       .when(Boolean(this.repo), (e) => e.child(h_flex().h(30).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).text_size(11.5)

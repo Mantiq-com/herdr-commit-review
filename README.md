@@ -15,9 +15,11 @@ review comments of their own, all with one small command.
   and each is shown as its own diff, under the commit's full message; with no
   file open, the selected commits' messages show on their own. A branch filter
   picks which branch.
-  Uncommitted mode shows the working tree against HEAD, new files included. Its
-  threads belong to that worktree, and still show in Branch mode once the work
-  is committed.
+  Uncommitted mode shows the working tree against HEAD, new files included, of
+  the worktree where the picked branch is checked out, even when the terminal is
+  in another one. A branch that is checked out nowhere has no uncommitted
+  changes: the terminal's own worktree shows instead. The threads belong to that
+  worktree, and still show in Branch mode once the work is committed.
 - **Viewed ticks.** Every file has a Viewed box. A file you ticked shows
   "changed" again when a later commit changes it, as on GitHub, or in
   Uncommitted mode when it is edited again.

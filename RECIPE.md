@@ -15,10 +15,12 @@ Top to bottom, in one rounded card on the theme's `background`:
 1. **Header**, 42px: a three-pill switch **Branch | Commits | Uncommitted**
    (24px pills in a bordered `raised` box), a branch picker (a select-looking
    box with the branch name and a chevron; its popover lists local branches,
-   marking "checked out" and "base"; not in Uncommitted mode, which is always
-   the checked-out branch), then on the right **Ask agent** (a box with a
-   chevron; its popover lists the installed agents). Both popovers are as tall
-   as their list, up to 320px; a longer list scrolls, with its own scrollbar.
+   marking "checked out" and "base"; in Uncommitted mode only the branches
+   checked out in a worktree, the terminal's marked "terminal's folder", and no
+   picker while the terminal's HEAD is detached), then on the right **Ask
+   agent** (a box with a chevron; its popover lists the installed agents). Both
+   popovers are as tall as their list, up to 320px; a longer list scrolls, with
+   its own scrollbar.
 2. **Status row**, 30px, 11.5px text: "3/12 viewed" (green when all are
    viewed), `+added` in green and `−removed` in red, and on the right a 22px
    pane button (Lucide's panel-right) while a file is open, then a solid
@@ -34,7 +36,8 @@ Top to bottom, in one rounded card on the theme's `background`:
    differs since an amend or rebase. Commits not on the branch (from a request)
    carry a "not on <branch>" tag. Branch mode's unfolded list shows the same.
    In Uncommitted mode one line, "Uncommitted changes on <branch> · against
-   HEAD <short sha>".
+   HEAD <short sha>", then "· in <folder>" when that is not the terminal's
+   worktree.
 4. **File list**, up to 220px, 28px rows: a Viewed tick box (accent when ticked,
    `blocked` border when the file changed since), the status letter (A green,
    D red, others `blocked`), the folder dimmed and the file name, "changed" in
@@ -116,6 +119,11 @@ there are none.
   as clicked, however many files are ticked quickly, until the panel has read
   the store after the save. A tick that cannot be saved goes back to what the
   store holds, with the error.
+- Uncommitted mode shows the worktree where the picked branch is checked out,
+  whichever worktree the terminal is in; its comments, its ticks and the agent
+  that Ask agent starts belong to that worktree. The terminal's own worktree
+  shows when the picked branch is checked out nowhere (also during a rebase,
+  which detaches HEAD) and while the terminal's HEAD is detached.
 - Uncommitted mode lists what `git status` lists, untracked files included,
   against HEAD. A file's fingerprint is HEAD's blob and the working tree's
   content hash (`git hash-object`, which writes nothing), so a tick reads
@@ -144,7 +152,8 @@ there are none.
 
 - `mods/commit-review/main.js`: the panel, the switch strip and the entry of
   the dialog. `git.js`: git reads (`rev-parse`, `for-each-ref` and
-  `symbolic-ref` for the branches and the base, `merge-base`,
+  `symbolic-ref` for the branches and the base, `worktree list --porcelain` for
+  the folder each branch is checked out in, `merge-base`,
   `log -z --raw --no-abbrev --no-renames --diff-merges=first-parent` for the
   commits, their messages and their files,
   `diff --raw --numstat -z --no-abbrev`, `diff` of one file; for Uncommitted
@@ -176,8 +185,9 @@ there are none.
   output is remembered (up to about 32 million characters, shared by the panel and
   the reader). Never use `git.fixed` with a ref or the working tree, or changes
   there stop showing.
-- Start the repository and branch reads of a load before the store's: a host can
-  queue commands beyond the first few, and everything else waits for those two.
+- Start the repository, branch and worktree reads of a load before the store's:
+  a host can queue commands beyond the first few, and everything else waits for
+  those three.
 - A read of the store can return after a later one, or without a tick that was
   clicked while it ran. Read it with `readStore` and show it with `applyStore`,
   which handle both.
@@ -240,3 +250,7 @@ there are none.
 - In Uncommitted mode a modified and a new, untracked file are listed; ticking
   one and then editing it makes it read "changed"; a comment there is listed
   by `herdr-review list --uncommitted` in that worktree and not in another one.
+- With the terminal in the main checkout and a branch checked out in a linked
+  worktree, picking that branch in Uncommitted mode lists that worktree's
+  changes and names its folder; a comment there is listed by `herdr-review list
+  --uncommitted --include-pending` in that worktree and not in the main checkout.

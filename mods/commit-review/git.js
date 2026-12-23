@@ -92,6 +92,27 @@ export async function refsOf(git, preferred) {
   return { tips, current: head?.replace(HEADS, "") ?? null, base, baseTip };
 }
 
+/** The checked-out branches, each with its worktree's top folder. For-each-ref's
+ *  `worktreepath` does not tell a bare repository or a deleted worktree, which
+ *  have no working tree to read, from a usable one. */
+export async function worktreesOf(git) {
+  const worktrees = new Map();
+  for (const record of (await must(git, ["worktree", "list", "--porcelain"])).split("\n\n")) {
+    const lines = record.split("\n"), valueOf = (label) => lines.find((l) => l.startsWith(`${label} `))?.slice(label.length + 1);
+    const branch = valueOf("branch");
+    if (branch && !lines.some((l) => l === "prunable" || l.startsWith("prunable "))) worktrees.set(branch.replace(HEADS, ""), valueOf("worktree"));
+  }
+  return worktrees;
+}
+
+/** The worktree whose uncommitted changes show when `branch` is picked: the one
+ *  it is checked out in, else the terminal's own (`root`, on `current`), as
+ *  always while the terminal's HEAD is detached. */
+export function worktreeOf({ worktrees, current }, branch, root) {
+  const other = current !== null && branch !== current ? worktrees.get(branch) : undefined;
+  return other ? { branch, root: other } : { branch: current, root };
+}
+
 /** Commits as LOG prints them: each record, then the commit's files with their
  *  blobs. `change` is the commit's identity across amend and rebase, which keep
  *  the author and the author date; the subject keeps apart two commits made in

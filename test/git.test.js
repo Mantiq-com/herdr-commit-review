@@ -1,11 +1,12 @@
 // The Review panel's git reads (mods/commit-review/git.js) on throwaway
-// repositories: which branch a review compares against, and that remembering
-// the output of commands on object ids never hides a change.
+// repositories: which branch a review compares against, which worktree's
+// uncommitted changes it shows, and that remembering the output of commands on
+// object ids never hides a change.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -28,7 +29,7 @@ registerHooks({
   resolve: (specifier, context, next) => specifier === "herdr"
     ? { url: "data:text/javascript,export const exec = globalThis.testExec;", shortCircuit: true } : next(specifier, context),
 });
-const { gitIn, refsOf, mergeOf, commitsOf, commitsByHash, filesOf, uncommittedOf, diffOf } = await import("../mods/commit-review/git.js");
+const { gitIn, refsOf, worktreesOf, worktreeOf, mergeOf, commitsOf, commitsByHash, headOf, filesOf, uncommittedOf, diffOf } = await import("../mods/commit-review/git.js");
 
 let made = 0;
 /** A repository with one commit on `branch`; `run` runs git in it and returns its output. */
@@ -120,6 +121,50 @@ test("a branch that moved, and an edited working tree, are read again", async ()
   const one = await edit("edit one\n"), two = await edit("edit two\n");
   assert.deepEqual([one.added, two.added], [["+edit one"], ["+edit two"]]);
   assert.notEqual(one.blob, two.blob);
+});
+
+/** A new branch of `repo` in a linked worktree of its own: that worktree's folder. */
+function linked(repo, branch) {
+  const root = join(work, `linked-${++made}`);
+  repo.run("worktree", "add", "--quiet", "-b", branch, root);
+  return realpathSync(root);
+}
+/** What Uncommitted mode shows with `branch` picked while the terminal is in
+ *  `root`: the branch, the worktree and the lines added in each file. */
+async function uncommittedFrom(root, branch) {
+  const git = gitIn(root, null), [{ tips, current }, worktrees] = await Promise.all([refsOf(git, null), worktreesOf(git)]);
+  const shown = worktreeOf({ worktrees, current }, branch, root), at = gitIn(shown.root, null);
+  const head = tips.get(shown.branch) ?? await headOf(at), added = {};
+  for (const f of (await uncommittedOf(at, head)).files) added[f.path] = (await diffOf(at, head, null, f)).filter((l) => l[0] === "+");
+  return { ...shown, added };
+}
+
+test("the uncommitted changes are those of the picked branch's worktree, not of the terminal's", async () => {
+  const repo = repository("main"), feat = linked(repo, "feat");
+  writeFileSync(join(repo.root, "app.txt"), "edited on main\n");
+  writeFileSync(join(feat, "app.txt"), "edited on feat\n");
+  writeFileSync(join(feat, "new.txt"), "new on feat\n");
+  const onFeat = { branch: "feat", root: feat, added: { "app.txt": ["+edited on feat"], "new.txt": ["+new on feat"] } };
+  assert.deepEqual(await uncommittedFrom(repo.root, "feat"), onFeat);
+  assert.deepEqual(await uncommittedFrom(feat, "feat"), onFeat);
+  assert.deepEqual(await uncommittedFrom(repo.root, "main"), { branch: "main", root: repo.root, added: { "app.txt": ["+edited on main"] } });
+});
+
+test("the terminal's own changes show when the picked branch has no worktree, or HEAD is detached", async () => {
+  const repo = repository("main"), added = { "app.txt": ["+edited"] };
+  linked(repo, "feat");
+  repo.run("branch", "idle");
+  writeFileSync(join(repo.root, "app.txt"), "edited\n");
+  assert.deepEqual(await uncommittedFrom(repo.root, "idle"), { branch: "main", root: repo.root, added });
+  repo.run("switch", "--quiet", "--detach");
+  assert.deepEqual(await uncommittedFrom(repo.root, "feat"), { branch: null, root: repo.root, added });
+});
+
+test("a bare repository's HEAD branch and a deleted worktree have no working tree to show", async () => {
+  const repo = repository("main"), feat = linked(repo, "feat"), gone = linked(repo, "gone");
+  rmSync(gone, { recursive: true });
+  repo.run("config", "core.bare", "true");
+  assert.deepEqual([...await worktreesOf(gitIn(feat, null))], [["feat", feat]]);
 });
 
 test("a command on object ids runs once, and again after it failed", async () => {
