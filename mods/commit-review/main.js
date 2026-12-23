@@ -38,6 +38,7 @@ import { palette } from "./palette.js";
 import { SendDialog } from "./dialog.js";
 import { gitIn, repoOf, branchesOf, baseOf, commitsOf, commitsByHash, emptyTreeOf, headOf, filesOf, uncommittedOf, diffOf, oldLinesOf } from "./git.js";
 import { loadThreads, loadViewed, addThread, reply, resolve, reopen, editComment, deleteComment, publish, setViewed, unsetViewed } from "./store.js";
+import { Ticks } from "./ticks.js";
 import { diffRows, anchorOf, place, expand, revealOf, addRange, MORE_LINES } from "./diff.js";
 import { reviewText, reviewTask, whereOf } from "./agent.js";
 
@@ -151,6 +152,7 @@ export default class Review extends View {
     this.noteText = "";
     this.gen = 0;
     this.picked = null;
+    this.ticks = new Ticks();
     this.reset();
     this.refresh(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
@@ -259,12 +261,7 @@ export default class Review extends View {
     const lists = await Promise.all(units.map((u) => u.to === null ? uncommittedOf(git, u.from) : filesOf(git, u.from, u.to)));
     units.forEach((u, i) => { u.files = lists[i].files; u.limited = lists[i].limited; });
 
-    let threads = same ? this.threads : [], viewed = same ? this.viewed : {}, store = null, storeError = null;
-    try {
-      const loaded = await loadThreads(repo.root, on);
-      threads = loaded.threads; store = loaded.store;
-      viewed = await loadViewed(repo.root, on);
-    } catch (e) { storeError = String(e?.message ?? e); }
+    const store = await this.readStore(repo.root, on);
     if (stale()) { this.again = true; return; }
 
     if (!same) { this.reset(); }
@@ -272,10 +269,9 @@ export default class Review extends View {
       setShared(REQUEST, null);
       if (!asked) this.note_ = `Git Graph asked to review a commit of ${request.root}, but this panel shows ${repo.root}`;
     }
-    Object.assign(this, { repo: { ...repo, id }, on, git, branches, current, branch, base, merge, tip, commits, extra, mode, selected, units, emptyTree, viewed, storeError, error: null });
-    this.setThreads(threads);
+    Object.assign(this, { repo: { ...repo, id }, on, git, branches, current, branch, base, merge, tip, commits, extra, mode, selected, units, emptyTree, error: null });
+    this.applyStore(store, cx);
     if (asked) { this.remember(); this.open = null; this.closed = false; }
-    if (store) this.watchStore(store, cx);
     if (this.open && !this.fileOf(this.open)) { this.open = null; this.setLines([]); }
     // A commit just picked opens on its first file, so its message shows at
     // once; otherwise the first unit's first file opens.
@@ -300,13 +296,9 @@ export default class Review extends View {
     const open = this.open?.unit === unit.key && this.open?.path === path ? this.open : { unit: unit.key, path };
     if (open !== this.open && this.composer && this.composer.kind !== "thread") this.closeComposer();
     Object.assign(this, { repo, on: repo.on, git: gitIn(repo.root, repo.on), units: [unit], open, closed: false, error: null });
-    try {
-      const loaded = await loadThreads(repo.root, repo.on);
-      if (this.contextKey() !== context) { this.again = true; return; }
-      this.storeError = null;
-      this.setThreads(loaded.threads);
-      if (loaded.store) this.watchStore(loaded.store, cx);
-    } catch (e) { this.storeError = String(e?.message ?? e); }
+    const store = await this.readStore(repo.root, repo.on);
+    if (this.contextKey() !== context) { this.again = true; return; }
+    this.applyStore(store, cx);
     await this.loadDiff(context);
     this.rebuild();
   }
@@ -359,16 +351,30 @@ export default class Review extends View {
 
   async reloadThreads(cx) {
     if (!this.repo) return;
-    const { root, id } = this.repo, on = this.on;
-    try {
-      const loaded = await loadThreads(root, on);
-      const viewed = await loadViewed(root, on);
-      if (this.repo?.id !== id) return;
-      this.viewed = viewed; this.storeError = null;
-      this.setThreads(loaded.threads);
-      this.watchStore(loaded.store, cx);
-    } catch (e) { this.storeError = String(e?.message ?? e); }
+    const { root, id } = this.repo, store = await this.readStore(root, this.on);
+    if (this.repo?.id !== id) return;
+    this.applyStore(store, cx);
     cx.notify();
+  }
+
+  // The threads and the Viewed ticks, read together, or the `error` of reading them.
+  async readStore(root, on) {
+    const read = this.ticks.start();
+    try {
+      const [{ threads, store }, viewed] = await Promise.all([loadThreads(root, on), loadViewed(root, on)]);
+      return { read, threads, store, viewed };
+    } catch (e) { return { read, error: String(e?.message ?? e) }; }
+  }
+
+  // Shows what readStore read of this.repo, unless a later read already shows.
+  applyStore({ read, threads, store, viewed, error = null }, cx) {
+    this.storeError = error;
+    if (error) return;
+    const shown = this.ticks.apply(this.repo.id, read, viewed);
+    if (!shown) return;
+    this.viewed = shown;
+    this.setThreads(threads);
+    if (store) this.watchStore(store, cx);
   }
 
   // New threads, and a toast for each comment an agent submitted since the
@@ -668,11 +674,15 @@ export default class Review extends View {
   toggleViewed(unit, f, cx) {
     if (!this.repo) return;
     const k = this.viewKey(unit, f), on = this.viewState(unit, f) !== "yes", value = blobsOf(f);
-    const { root } = this.repo, where = this.on;
+    const { root, id } = this.repo, where = this.on;
     if (on) this.viewed = { ...this.viewed, [k]: value };
     else { const { [k]: _gone, ...rest } = this.viewed; this.viewed = rest; }
+    const saved = this.ticks.change(id, k, on ? value : null, () => on ? setViewed(root, where, k, value) : unsetViewed(root, where, k));
     if (on && this.open?.unit === unit.key && this.open?.path === f.path) this.nextUnviewed(cx);
-    this.act(() => on ? setViewed(root, where, k, value) : unsetViewed(root, where, k), cx);
+    cx.spawn(async (cx) => {
+      try { await saved; }
+      catch (e) { this.note_ = `Viewed tick not saved: ${e?.message ?? e}`; await this.reloadThreads(cx); }
+    });
     cx.notify();
   }
 

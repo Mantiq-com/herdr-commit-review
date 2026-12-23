@@ -112,6 +112,10 @@ there are none.
   and rebase keep. So a rewritten commit keeps the ticks of the files it did
   not change, and its threads (`herdr-review` writes the same identity on
   commit threads). Listed commits that share an identity keep their own.
+- A click on a tick box shows at once and is saved in the background. It stays
+  as clicked, however many files are ticked quickly, until the panel has read
+  the store after the save. A tick that cannot be saved goes back to what the
+  store holds, with the error.
 - Uncommitted mode lists what `git status` lists, untracked files included,
   against HEAD. A file's fingerprint is HEAD's blob and the working tree's
   content hash (`git hash-object`, which writes nothing), so a tick reads
@@ -145,7 +149,8 @@ there are none.
   hunks), each
   with `--no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false`.
   `store.js`: every thread read and write goes through `exec("herdr-review", …,
-  { cwd, on })`. `diff.js`: diff rows, the revealed lines around the hunks
+  { cwd, on })`. `ticks.js`: the Viewed ticks shown while saves and reads of the
+  store overlap. `diff.js`: diff rows, the revealed lines around the hunks
   (`expand`), and thread placement. `highlight.js` and
   `palette.js`: the tokenizer and its colors. `agent.js`: the review message and
   the reviewer's task. `dialog.js`: the send dialog.
@@ -160,6 +165,9 @@ there are none.
 
 ## Watch out
 
+- A read of the store can return after a later one, or without a tick that was
+  clicked while it ran. Read it with `readStore` and show it with `applyStore`,
+  which handle both.
 - A virtual list row can hold no handler and no input, so thread cards open
   through the list's `on_item_click`, and the comment card floats outside it.
   For the same reason each expand direction is a row of its own: one row
@@ -190,7 +198,9 @@ there are none.
 - `herdr-app check mods/commit-review` passes.
 - `bash herdr-review/test.sh "$(command -v herdr-review)"` passes, and fails
   when the lock in `herdr-review.py` is removed.
-- `node --test test/diff.test.js` passes.
+- `node --test "test/*.test.js"` passes.
+- On a remote space, ticking and unticking several files quickly never shows a
+  file in another state than the last click left it.
 - In a modified file with hunks far apart, ↑ and ↓ show 20 more lines with
   both line numbers right, a short run opens whole and joins its hunks, and a
   comment on a revealed line is listed by `herdr-review list` with that line.

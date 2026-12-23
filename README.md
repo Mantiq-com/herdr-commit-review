@@ -158,7 +158,7 @@ outside the repository and makes no network request.
 
 ```sh
 bash herdr-review/test.sh "$(command -v herdr-review)"   # needs git and jq
-node --test test/diff.test.js                            # needs git and Node.js (tested with 24)
+node --test "test/*.test.js"                             # needs git and Node.js (tested with 24)
 herdr-app check mods/commit-review
 ```
 
